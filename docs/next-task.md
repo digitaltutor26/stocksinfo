@@ -1,182 +1,232 @@
 # 다음 구현 과제 명세서 (`docs/next-task.md`)
 
-> **기준 문서**: [`docs/requirements.md`](./requirements.md) (FR-01, FR-04 미구현 구간 해소)  
-> **구현 담당자(Codex) 안내**: 본 문서는 단일 구현 기준입니다. 아래 정의된 함수 시그니처, 딕셔너리 키 이름, 문자열 포맷, 완료 조건 및 테스트 케이스를 그대로 준수하여 구현하고, 구현 완료 후 결과를 `docs/implementation-result.md`에 기록하세요.
+> **기준 문서**: [`docs/requirements.md`](./requirements.md) (FR-06 ~ FR-11 및 R-1 수치 안전성 통합 구현)  
+> **구현 담당자(Codex) 안내**: 본 문서는 단일 구현 기준입니다. **기존 96개 테스트와의 하위 호환성을 100% 유지(`store.py` 기존 인터페이스 보존 + JSON 양방향 동기화)**하면서 아래 정의된 모듈, 함수 시그니처, DB 스키마, 이중 대시보드(A안 정적 웹앱 + B안 FastAPI), 테스트 시나리오를 구현하고 결과를 `docs/implementation-result.md`에 기록하세요.
 
 ---
 
-## 1. 선정 기능 및 배경
+## 1. 구현 목표 및 핵심 아키텍처 (JSON 동기화 + `store.py` 하위 호환)
 
-- **선정 기능**: **축 A(위치)·축 C(펀더멘털) 핵심 지표의 신호/리포트/LLM 페이로드 연결 및 미사용 시황 수집기 파이프라인 정리**
-- **현재 상태 및 문제점**:
-  1. `collectors/watchlist_stocks.py`(축 A)와 `collectors/fundamentals.py`(축 C)에서 52주 밴드 백분위(`week52_pct`), 200일선 이격도(`pct_vs_ma200`), 52주 고점 대비 낙폭(`drawdown_from_high_pct`), 3·6·12개월 수익률, 벤치마크 대비 6개월 상대강도(`relative_strength_6m_pct`), PER(`trailing_pe`), PBR(`price_to_book`), 목표주가(`target_mean_price`) 등을 이미 수집하고 있습니다.
-  2. 그러나 `main.py`의 `_attach_related_news()`는 LLM(`interpret_signals`)에 `{"symbol", "severity", "type", "message", "related_news"}`만 전달하고 **수집된 위치·펀더멘털 데이터를 전부 누락**하고 있으며, `report.py`의 신호등 헤더에서도 해당 종목의 위치·밸류에이션 요약이 전혀 표시되지 않습니다.
-  3. 또한 `main.collect_all()`이 이메일 리포트(`build_email`)에서 전혀 쓰이지 않는 `us_market`, `kr_market`, `news` 수집기를 매번 호출하여 불필요한 네트워크 대기와 에러 노이즈를 발생시키고 있습니다.
+### 1.1 왜 JSON 동기화와 `store.py` 유지를 함께 설계하는가?
+1. **기존 테스트 96개 보호 (`store.py` v1 인터페이스 유지)**:
+   - 기존 코드와 테스트(`tests/test_store.py`, `tests/web/test_app.py`)는 `store.WATCHLIST_FILE`(`{"us": [...], "kr": [...]}`)과 `store.RECIPIENTS_FILE`(`{"emails": [...]}`), `load_watchlist()`, `save_watchlist()`, `load_recipients()`, `save_recipients()`를 직접 사용합니다.
+   - 따라서 이 기존 함수들의 시그니처와 반환 형태는 **그대로 유지**하여 기존 테스트가 단 하나도 깨지지 않게 합니다.
+2. **이중 대시보드(A안 정적 웹앱 + B안 로컬 FastAPI) 데이터 단일화**:
+   - 정적 웹앱(`dashboard/index.html`, A안)은 브라우저에서 GitHub API로 `config/watchlist.json`, `config/report.json`, `data/latest.json`을 읽고 씁니다.
+   - 로컬 FastAPI(`web/app.py`, B안)는 로컬 JSON 파일들과 SQLite(`stocksinfo.db`)를 직접 읽고 씁니다.
+   - `store.py`에서 `save_watchlist()` 호출 시 `config/watchlist.json`(v2 확장 스키마)도 자동 동기화하고, 반대로 `save_watchlist_config()` 호출 시 루트 `watchlist.json`(v1)도 자동 갱신하여 **어느 쪽에서 수정하든 두 파일이 항상 일치**하도록 설계합니다.
+   - 마찬가지로 `history.py`에서 매수/매도 거래(`record_transaction`)로 보유수량·평단가가 바뀌면 `config/watchlist.json`의 해당 종목 `shares`, `avg_buy_price`에 동기화하고, 정적 웹앱에서 `config/watchlist.json`의 `shares`, `avg_buy_price`를 수정하면 `history.sync_holdings_from_config()`로 SQLite `portfolio_holdings`에 반영합니다.
 
 ---
 
 ## 2. 구현 범위 (Scope)
 
-### 2.1 `main.py` 수정 범위
-1. **`collect_all(all_symbols: list) -> dict` 미사용 수집기 호출 제거**
-   - `collect_all`에서 실제 브리핑(`build_email`)에 쓰이지 않는 `us_market.fetch`, `kr_market.fetch`, `news.fetch` 호출을 제거한다.
-   - `economic_cal.fetch`는 항상 실행하고, `all_symbols`가 비어 있지 않을 때 `watchlist_stocks.fetch(all_symbols)`(`"watchlist"`)와 `fundamentals.fetch(all_symbols)`(`"fundamentals"`)를 실행한다.
-   - `economic_cal` 결과(`dict`) 내부의 `"errors"` 리스트는 기존과 동일하게 `results["_errors"]`에 병합한다.
-   - *(주의: `collectors/us_market.py`, `collectors/kr_market.py`, `collectors/news.py` 파일 자체와 해당 단위 테스트 파일은 삭제하지 않는다.)*
-2. **신호 객체에 축 A(위치)·축 C(펀더멘털) 컨텍스트 첨부 (`_attach_related_news`)**
-   - 시그니처:
-     ```python
-     def _attach_related_news(
-         detected_signals: list,
-         watchlist: dict,
-         fundamentals_data: dict | None = None,
-     ) -> list:
-     ```
-     *(기존 2개 인자 호출 `_attach_related_news(detected_signals, watchlist)`과도 하위 호환되도록 `fundamentals_data: dict | None = None` 기본값을 둔다.)*
-   - 추출할 키 상수 정의:
-     ```python
-     POSITION_CONTEXT_KEYS = (
-         "last_close",
-         "week52_pct",
-         "pct_vs_ma200",
-         "drawdown_from_high_pct",
-         "return_3m_pct",
-         "return_6m_pct",
-         "return_12m_pct",
-         "relative_strength_6m_pct",
-         "volume_ratio",
-     )
-     FUNDAMENTAL_CONTEXT_KEYS = (
-         "trailing_pe",
-         "forward_pe",
-         "price_to_book",
-         "target_mean_price",
-         "recommendation",
-         "next_earnings_date",
-     )
-     ```
-   - 각 신호 `sig`에 대해:
-     - `pos = (watchlist or {}).get(sig["symbol"]) or {}` (단, `"error" in pos`이면 빈 딕셔너리 `{}`로 취급)
-     - `fund = (fundamentals_data or {}).get(sig["symbol"]) or {}` (단, `"error" in fund`이면 빈 딕셔너리 `{}`로 취급)
-     - 반환되는 각 신호 dict에 다음 3개 필드를 포함시킨다:
-       - `"related_news": (pos.get("news") or [])[:3]`
-       - `"position": {k: pos.get(k) for k in POSITION_CONTEXT_KEYS if pos.get(k) is not None}`
-       - `"fundamentals": {k: fund.get(k) for k in FUNDAMENTAL_CONTEXT_KEYS if fund.get(k) is not None}`
-3. **`build_email(watchlist: dict, fundamentals_data: dict, econ_cal: dict) -> str` 연결**
-   - `enriched_signals = _attach_related_news(detected_signals, watchlist, fundamentals_data)`로 호출한다.
-   - `report.build_report(detected_signals, watchlist_symbols, today_str, calendar_events, detail_text, watchlist=watchlist, fundamentals=fundamentals_data)`로 `watchlist`와 `fundamentals_data`를 전달한다.
+### 2.1 과제 1 (`FR-06`, `FR-10`, `FR-11`): `store.py` 종목 자동 환산·종목명 병기 및 v1/v2 JSON 양방향 동기화
 
-### 2.2 `report.py` 수정 범위
-1. **종목별 위치·밸류에이션 한 줄 요약 포맷터 추가 (`format_position_summary`)**
-   - 시그니처:
+1. **종목코드 자동 환산 및 종목명 매핑 (`store.py`)**
+   - `DEFAULT_SYMBOL_NAMES: dict[str, str]` 정의:
      ```python
-     def format_position_summary(pos: dict | None, fund: dict | None = None) -> str:
+     DEFAULT_SYMBOL_NAMES = {
+         "NVDA": "NVIDIA",
+         "AAPL": "Apple",
+         "TSLA": "Tesla",
+         "MSFT": "Microsoft",
+         "GOOGL": "Alphabet",
+         "AMZN": "Amazon",
+         "META": "Meta",
+         "005930.KS": "삼성전자",
+         "000660.KS": "SK하이닉스",
+         "035420.KS": "NAVER",
+         "005380.KS": "현대차",
+         "069500.KS": "KODEX 200",
+         "105560.KS": "KODEX 삼성그룹",
+         "122630.KS": "KODEX 레버리지",
+     }
      ```
-   - 동작 규칙:
-     - `pos`가 `None`이거나 `"error" in pos`이면 빈 딕셔너리 `{}`로 처리하고, `fund`가 `None`이거나 `"error" in fund`이면 빈 딕셔너리 `{}`로 처리한다.
-     - 아래 순서대로 값이 `None`이 아닌 항목만 리스트에 담아 `" · "`로 연결하여 반환한다 (모든 항목이 `None`이면 `""` 반환):
-       1. `pos.get("week52_pct") is not None` → `f"52주 밴드 {pos['week52_pct']:.1f}%"`
-       2. `pos.get("pct_vs_ma200") is not None` → `f"200일선 {pos['pct_vs_ma200']:+.1f}%"`
-       3. `pos.get("relative_strength_6m_pct") is not None` → `f"6M 상대강도 {pos['relative_strength_6m_pct']:+.1f}%p"`
-       4. `fund.get("trailing_pe") is not None` → `f"PER {fund['trailing_pe']:.1f}배"`
-     - 출력 예시: `"52주 밴드 88.0% · 200일선 +14.2% · 6M 상대강도 +9.1%p · PER 28.5배"`
-2. **`build_header` 및 `build_report`에서 위치·밸류에이션 요약 줄 출력**
-   - 시그니처 (기존 호출과 100% 하위 호환 유지):
-     ```python
-     def build_header(
-         signals: list[dict],
-         watchlist_symbols: list[str],
-         today: str,
-         watchlist: dict | None = None,
-         fundamentals: dict | None = None,
-     ) -> str:
-     ```
-     ```python
-     def build_report(
-         signals: list[dict],
-         watchlist_symbols: list[str],
-         today: str,
-         calendar_events: list[str],
-         detail_text: str = "",
-         watchlist: dict | None = None,
-         fundamentals: dict | None = None,
-     ) -> str:
-     ```
-   - `build_header`에서 `🔴 확인 필요` 및 `🟡 관찰`의 각 신호 줄(`  {s['symbol']:<8}{s['message']}`)을 출력한 직후, `watchlist` 또는 `fundamentals`에 해당 종목 데이터가 존재하여 `summary = format_position_summary((watchlist or {}).get(s["symbol"]), (fundamentals or {}).get(s["symbol"]))`가 빈 문자열이 아니면 바로 다음 줄에 아래 형식으로 추가한다:
-     ```
-         └ 52주 밴드 88.0% · 200일선 +14.2% · 6M 상대강도 +9.1%p · PER 28.5배
-     ```
-     *(앞 공백 4칸 + `└ ` + `summary`)*
-   - `watchlist`와 `fundamentals`가 모두 `None`(또는 빈 dict)으로 호출된 경우에는 기존 출력과 완전히 동일해야 한다.
+   - `normalize_symbol(market: str, raw: str) -> str`:
+     - `sym = (raw or "").strip().upper()`
+     - 빈 문자열이면 `""` 반환.
+     - `market == "kr"`이고 `sym`이 6자리 숫자(`sym.isdigit() and len(sym) == 6`)이면 `f"{sym}.KS"` 반환 (이미 `.KS` 또는 `.KQ`가 있으면 그대로 반환).
+     - 그 외에는 `sym` 반환.
+   - `get_symbol_name(symbol: str, custom_names: dict | None = None) -> str | None`:
+     - `(custom_names or {}).get(symbol) or DEFAULT_SYMBOL_NAMES.get(symbol)` 반환.
+   - `format_symbol_display(symbol: str, custom_names: dict | None = None) -> str`:
+     - 종목명 `name`이 있으면 `f"{name} ({symbol})"` 반환 (예: `"삼성전자 (005930.KS)"`, `"NVIDIA (NVDA)"`), 없으면 `symbol` 그대로 반환.
 
-### 2.3 `summarizer/openrouter_client.py` 수정 범위
-- `SYSTEM_PROMPT`의 규칙 목록에 다음 지침을 반영한다:
-  - 전달된 신호 데이터의 `position`(52주 밴드 백분위, 200일선 이격도, 고점 대비 낙폭, 수익률, 6개월 상대강도 등) 및 `fundamentals`(PER, PBR, 목표주가 등)에 포함된 수치를 적극 인용하여 해당 신호의 중장기적 맥락을 설명하되, 데이터에 없는 숫자는 절대 계산하거나 지어내지 않는다.
+2. **`store.py` v1(`watchlist.json`, `recipients.json`) 유지 + v2(`config/watchlist.json`, `config/report.json`) 동기화**
+   - 상수 정의:
+     - `CONFIG_DIR = BASE / "config"`
+     - `WATCHLIST_CONFIG_FILE = CONFIG_DIR / "watchlist.json"`
+     - `REPORT_CONFIG_FILE = CONFIG_DIR / "report.json"`
+     - `DEFAULT_EMAIL_BLOCKS = ["portfolio", "focus", "positions", "trade", "calendar", "discovery", "guide"]`
+     - `DEFAULT_PROFILES` (`core_holding`: 핵심보유, `watching`: 관찰중, `accumulating`: 장기적립)
+   - 기존 함수 **100% 보존**:
+     - `load_watchlist() -> dict`: 기존대로 `WATCHLIST_FILE`에서 `{"us": [...], "kr": [...]}` 반환.
+     - `save_watchlist(data: dict)`: `WATCHLIST_FILE` 저장 후 `_sync_v1_to_v2_watchlist(data)`를 호출해 `WATCHLIST_CONFIG_FILE`의 종목 목록도 동기화(기존 종목의 `profile`, `shares`, `avg_buy_price`, `memo` 보존).
+     - `load_recipients() -> dict` & `save_recipients(data: dict)`: 기존 동작 유지 + `REPORT_CONFIG_FILE`의 `email.recipients`와 동기화.
+   - 신규 확장 설정 함수 추가:
+     - `load_watchlist_config() -> dict`: `WATCHLIST_CONFIG_FILE`이 있으면 로드하고, 없으면 `load_watchlist()`(v1)로부터 변환하여 `{"version": 2, "profiles": DEFAULT_PROFILES, "symbols": [{"symbol": sym, "name": get_symbol_name(sym) or "", "market": market, "profile": "watching", "shares": 0, "avg_buy_price": 0.0, "memo": ""} ...]}` 형태로 저장 후 반환.
+     - `save_watchlist_config(cfg: dict)`: `WATCHLIST_CONFIG_FILE` 저장과 동시에 `WATCHLIST_FILE`(v1 `{"us": [...], "kr": [...]}`)도 갱신하여 양방향 일관성 유지.
+     - `load_report_config() -> dict`: `REPORT_CONFIG_FILE` 로드 (없으면 기본 블록 `DEFAULT_EMAIL_BLOCKS`, `send_when_no_signal: "one_line"`, `recipients: load_recipients().get("emails", [])`, `discovery: {"enabled": True, "max_candidates": 3}` 포함한 기본 설정 저장 후 반환).
+     - `save_report_config(cfg: dict)`: `REPORT_CONFIG_FILE` 저장과 동시에 `RECIPIENTS_FILE`의 `"emails"`도 동기화.
 
 ---
 
-## 3. 수정할 파일 (Files to Modify)
+### 2.2 과제 2 (`FR-07`): 개인 포트폴리오, 일일 수익 변화, 매수/매도 원장 및 배당 추적 (`history.py`, `report.py`)
 
-| 파일 경로 | 수정 구분 | 주요 변경 내용 |
+1. **SQLite 테이블 3종 추가 (`history.py`)**
+   - `_connect()`에서 기존 `daily_snapshot` 외에 `portfolio_holdings`, `transactions`, `dividend_records` 테이블을 `CREATE TABLE IF NOT EXISTS`로 생성한다.
+2. **필수 함수 구현 (`history.py`)**
+   - `record_transaction(trade_date: str, symbol: str, side: str, quantity: float, price: float, fee: float = 0.0, memo: str = "") -> dict`:
+     - `side`는 `"BUY"` 또는 `"SELL"` (아니면 `ValueError`), `quantity <= 0` 또는 `price < 0` 또는 `fee < 0`이면 `ValueError`.
+     - `BUY`: 이동평균 매수가 `new_avg = ((old_qty * old_avg) + (quantity * price) + fee) / (old_qty + quantity)`로 `portfolio_holdings` 갱신.
+     - `SELL`: `quantity > old_qty`이면 `ValueError("보유 수량 초과 매도 불가")` 발생; `realized_pnl = round((price - old_avg) * quantity - fee, 2)` 계산 및 잔여 수량 차감(0주면 평단가 0.0).
+   - `sync_holdings_from_watchlist_config(watchlist_cfg: dict)`:
+     - 정적 웹앱(A안)에서 `config/watchlist.json`의 `shares`, `avg_buy_price`를 수정한 경우, 거래 내역(`transactions`)이 없는 종목에 대해 `portfolio_holdings` 테이블 값을 동기화한다.
+   - `get_holdings(only_positive: bool = True) -> list[dict]`
+   - `get_transactions(symbol: str | None = None, limit: int = 50) -> list[dict]`
+   - `record_dividend(pay_date: str, symbol: str, gross_amount: float, currency: str | None = None, net_amount: float | None = None, memo: str = "") -> dict`:
+     - `gross_amount <= 0`이면 `ValueError`.
+     - `currency` 미지정 시 `.KS`/`.KQ`는 `"KRW"`, 그 외는 `"USD"`.
+     - `net_amount` 미지정 시 원천징수 세율(한국 `KRW` 15.4%, 미국 `USD` 15.0%)을 차감한 세후 추정액 자동 계산.
+   - `get_dividends(symbol: str | None = None, limit: int = 50) -> list[dict]`
+   - `calculate_portfolio_summary(watchlist_data: dict | None = None, fundamentals_data: dict | None = None, usdkrw_rate: float = 1350.0) -> dict`:
+     - 보유종목별 `symbol`, `display_name`, `currency`, `quantity`, `avg_buy_price`, `last_close`(시세 수집 실패/누락 시 `avg_buy_price`로 폴백), `market_value`, `cost_basis`, `unrealized_pnl`, `unrealized_pnl_pct`, `daily_pnl_delta`(`prev_close` 존재 시 `(last_close - prev_close) * quantity`, 없으면 `0.0`)를 계산하고,
+     - 전체 합산 `total_value_krw`, `total_cost_krw`, `total_unrealized_pnl_krw`, `total_unrealized_pnl_pct`, `total_daily_delta_krw`, `total_realized_pnl_krw`, `total_dividends_gross_krw`, `total_dividends_net_krw`, `usdkrw_rate`를 반환한다.
+
+---
+
+### 2.3 과제 3 (`FR-08`, `R-1`): 포지션 지표 의미 설명 (`?` 툴팁 및 가이드) 및 비숫자 방어 (`report.py`)
+
+1. **`R-1` 비숫자 수치 방어 (`report.py`)**
+   - `_is_finite_number(value) -> bool` (`isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)`)를 추가하여 `format_position_summary`에서 `"Infinity"`, `float("nan")`, `float("inf")` 등이 들어와도 예외 없이 건너뛰도록 수정한다.
+2. **6대 핵심 지표 가이드 상수 및 포맷터 (`report.py`)**
+   - `METRIC_GUIDE: list[dict[str, str]]` (6종: `week52_pct`, `pct_vs_ma200`, `drawdown_from_high_pct`, `relative_strength_6m_pct`, `trailing_pe`, `volume_ratio`의 `key`, `label`, `desc`).
+   - `format_metric_guide() -> str`: `"💡 지표 읽는 법"` 섹션 텍스트 반환.
+   - `format_portfolio_section(portfolio_summary: dict | None) -> str`: `"💼 내 포트폴리오 요약"` 섹션 텍스트 반환.
+   - `format_trade_section(trade_data: dict | None) -> str`: `"📦 수출입 동향"` 섹션 텍스트 반환.
+   - `format_discovery_section(discovery_candidates: list[dict] | None) -> str`: `"🔍 오늘 기사에서 언급된 관심 외 후보"` 섹션 및 필수 경고 문구(`"ⓘ 기사 빈도는 중장기 가치와 상관이 낮습니다. 매수 추천이 아니라 후보 제시입니다."`) 반환.
+   - `build_report` 및 `build_no_signal_report`에 선택 인자 `portfolio_summary: dict | None = None`, `trade_data: dict | None = None`, `discovery_candidates: list[dict] | None = None`, `include_guide: bool = False`, `blocks: list[str] | set[str] | None = None`을 추가하여 기존 호출과 100% 하위 호환을 유지하면서 맞춤 블록 조립을 지원한다.
+
+---
+
+### 2.4 과제 4 (`FR-09`, `FR-10`, `FR-11`): 수출입동향 수집, 신규 발굴·발행 및 이중 대시보드(A안 + B안)
+
+1. **`collectors/trade_stats.py` (신규 — 한국 수출입동향 수집기)**
+   - `scheduled_trade_events(today: date | None = None, lookahead_days: int = 7) -> list[dict]`:
+     - `today`로부터 7일 이내에 매월 1일(`"관세청 전월 수출입동향 발표"`), 11일(`"관세청 1~10일 수출입 현황"`), 21일(`"관세청 1~20일 수출입 현황"`)이 있으면 반환 (월말~익월 1일 경계 포함).
+   - `fetch(today: date | None = None) -> dict`:
+     - 정기 발표 일정(`events`)과 수출입동향 RSS(`headlines`, 최대 3건), `errors`를 담은 dict 반환 (RSS 실패 시 예외 전파 없이 `errors`에 기록).
+2. **`publish.py` (신규 — A안/B안 공통 `data/latest.json` 스냅샷 발행기)**
+   - `LATEST_FILE = BASE / "data" / "latest.json"`
+   - `build_latest_payload(...) -> dict` 및 `save_latest(payload: dict)`, `load_latest() -> dict | None`:
+     - `generated_at`, `market_date`, `portfolio`(포트폴리오 요약), `signals`(탐지된 신호), `positions`(전체 관심종목의 현재가·종목명·52주 밴드·200일선·상대강도·PER·보유수익률), `trade_stats`(수출입동향), `calendar`(이번 주 일정), `discovery`(신규 발굴 후보), `metric_guide`(`METRIC_GUIDE`)를 JSON으로 직렬화해 `data/latest.json`에 저장한다.
+3. **B안: 로컬 FastAPI 대시보드 확장 (`web/app.py`, `web/templates/index.html`)**
+   - `POST /watchlist/add`: `store.normalize_symbol(market, symbol)` 적용 (`005930` 입력 시 `005930.KS` 자동 환산).
+   - `POST /portfolio/transaction`: 매수/매도 거래 추가 (`history.record_transaction` 호출 및 `watchlist_config` 동기화).
+   - `POST /portfolio/dividend`: 배당 내역 추가 (`history.record_dividend` 호출).
+   - `POST /settings/report`: 이메일 포함 블록(`blocks`: `portfolio`, `focus`, `positions`, `trade`, `calendar`, `discovery`, `guide`) 및 무신호일 발송 설정 저장 (`store.save_report_config`).
+   - `GET /api/latest`: `publish.load_latest()` 또는 현재 DB·설정 기반 요약 JSON 반환.
+   - `web/templates/index.html`:
+     - 관심종목 배지에 `삼성전자 (005930.KS)`처럼 종목명 병기 (`input type="hidden" name="symbol" value="{{ sym }}"` 유지)
+     - 💼 포트폴리오 수익 변화 요약 + 매수/매도 및 배당 입력 폼
+     - ⚙️ 아침 이메일 포함 섹션(블록) 체크박스 설정 폼
+     - 각 지표 옆 `?` 툴팁 및 하단 **"📖 포지션 지표 해석 가이드"** 카드
+4. **A안: 서버리스 정적 웹앱 (`dashboard/index.html`)**
+   - 단일 HTML+TailwindCSS+Vanilla JS로 구현하여 GitHub Pages/Cloudflare Pages 또는 로컬 정적 파일로 바로 열 수 있게 한다.
+   - 3개 탭 구성:
+     - **탭 1 (📊 오늘의 브리핑 & 전체 포지션)**: `data/latest.json`을 읽어 포트폴리오 요약, 신호, 전체 포지션 비교표(각 컬럼 헤더에 `?` 툴팁 해설 포함), 수출입동향, 신규 발굴 후보, 주간 일정을 표시.
+     - **탭 2 (💼 내 포트폴리오·배당)**: 종목별 보유수량, 평단가, 평가손익, 일일 수익 변화 및 배당 요약 표시.
+     - **탭 3 (⚙️ 종목 & 맞춤 메일 설정)**: 종목 추가(6자리 종목번호 자동 `.KS` 환산)·삭제, 보유수량·평단가·감시 프로필 편집, 아침 메일 포함 블록 체크박스 설정 후 GitHub Fine-grained PAT로 `config/watchlist.json`, `config/report.json` 커밋 및 `workflow_dispatch`(`🔄 지금 다시 받기`) 호출 지원.
+
+---
+
+## 3. 수정 및 추가할 파일 목록
+
+| 파일 경로 | 구분 | 주요 변경 내용 |
 |---|---|---|
-| `main.py` | 수정 | `collect_all`에서 미사용 수집기(`us_market`, `kr_market`, `news`) 호출 제거, `_attach_related_news`에 `position`·`fundamentals` 컨텍스트 추가, `build_email`에서 `report.build_report`로 `watchlist`·`fundamentals_data` 전달 |
-| `report.py` | 수정 | `format_position_summary(pos, fund)` 추가, `build_header` 및 `build_report`에 선택 인자 `watchlist`, `fundamentals` 추가 및 `    └ {summary}` 라인 렌더링 |
-| `summarizer/openrouter_client.py` | 수정 | `SYSTEM_PROMPT`에 `position` 및 `fundamentals` 컨텍스트 인용 규칙 명시 |
-| `tests/test_main.py` | 수정/추가 | `collect_all` 테스트를 정리된 수집기 기준에 맞게 갱신하고, LLM 페이로드에 `position`·`fundamentals`가 포함되는지 및 에러 종목 방어 테스트 추가 |
-| `tests/test_report.py` | 추가 | `format_position_summary` 단위 테스트 및 `build_header`/`build_report`의 위치 요약 줄 포함·생략 테스트 추가 |
-| `docs/implementation-result.md` | 신규 생성 | 구현 완료 후 변경 파일, 구현 내용 요약, `pytest` 실행 결과를 정리하여 작성 |
+| `store.py` | 수정 | `normalize_symbol`, `DEFAULT_SYMBOL_NAMES`, `get_symbol_name`, `format_symbol_display` 추가 + v1(`watchlist.json`, `recipients.json`) 유지 및 v2(`config/watchlist.json`, `config/report.json`) 양방향 동기화 |
+| `history.py` | 수정 | `portfolio_holdings`, `transactions`, `dividend_records` 테이블 및 매수/매도(`record_transaction`), 배당(`record_dividend`), 포트폴리오 요약(`calculate_portfolio_summary`), JSON 동기화 함수 추가 |
+| `collectors/trade_stats.py` | 신규 | 한국 수출입동향 정기 발표 일정(매월 1·11·21일) 및 수출입 RSS 헤드라인 수집기 |
+| `publish.py` | 신규 | A안/B안 대시보드 공통 뷰 데이터(`data/latest.json`) 생성·저장·로드 모듈 |
+| `report.py` | 수정 | `_is_finite_number` 비숫자 방어(R-1), `METRIC_GUIDE`, `format_metric_guide`, `format_portfolio_section`, `format_trade_section`, `format_discovery_section` 및 블록 선택 조립 지원 |
+| `main.py` | 수정 | `trade_stats` 수집 연동, 포트폴리오 요약 계산, `publish.save_latest` 호출 및 `report.json` 블록 설정에 따른 이메일 생성(기존 `build_email(watchlist, fundamentals, econ_cal)` 3인자 호출 하위 호환 유지) |
+| `web/app.py` | 수정 | `normalize_symbol` 적용, `/portfolio/transaction`, `/portfolio/dividend`, `/settings/report`, `/api/latest` 라우트 추가 |
+| `web/templates/index.html` | 수정 | 종목명 병기, 포트폴리오/거래/배당 UI, 이메일 블록 선택 UI, `?` 툴팁 및 지표 해석 가이드 섹션 추가 |
+| `dashboard/index.html` | 신규 | 서버리스 정적 웹앱(A안): `data/latest.json` 뷰어 + `?` 툴팁 + GitHub API 기반 `config/*.json` 편집 및 `workflow_dispatch` 트리거 |
+| `tests/test_store.py` | 수정 | `normalize_symbol`, `format_symbol_display`, v1↔v2 JSON 양방향 동기화 테스트 추가 |
+| `tests/test_history.py` | 수정 | 매수/매도 평단가·실현손익, 초과 매도 방어, 배당 세후 계산, `calculate_portfolio_summary` 테스트 추가 |
+| `tests/test_report.py` | 수정 | R-1 비숫자 방어, 포트폴리오·수출입·지표 가이드·신규 발굴 섹션 포맷 테스트 추가 |
+| `tests/collectors/test_trade_stats.py` | 신규 | 수출입동향 일정 및 RSS 수집/에러 격리 단위 테스트 추가 |
+| `tests/test_publish.py` | 신규 | `data/latest.json` 페이로드 생성 및 저장/로드 테스트 추가 |
+| `tests/web/test_app.py` | 수정 | 6자리 한국 종목 자동 환산, 거래·배당 등록, 이메일 블록 설정, 지표 가이드 렌더링 테스트 추가 |
+| `docs/implementation-result.md` | 갱신 | 구현 결과 및 전체 `pytest` 실행 결과 기록 |
 
 ---
 
 ## 4. 완료 조건 (Definition of Done)
 
-1. `main.collect_all(all_symbols)` 호출 시 `us_market.fetch`, `kr_market.fetch`, `news.fetch`가 호출되지 않고, `economic_cal.fetch`와 (`all_symbols` 존재 시) `watchlist_stocks.fetch`, `fundamentals.fetch`만 실행되어야 한다.
-2. `main._attach_related_news(detected_signals, watchlist, fundamentals_data)` 호출 결과 각 신호 딕셔너리에 `"related_news"`, `"position"`, `"fundamentals"` 키가 포함되어야 하며, 값이 `None`인 세부 지표는 `"position"` / `"fundamentals"` 딕셔너리에서 제외되어야 한다.
-3. `report.format_position_summary(pos, fund)`가 `week52_pct`, `pct_vs_ma200`, `relative_strength_6m_pct`, `trailing_pe` 중 존재하는 값만 `" · "`로 연결한 문자열을 반환해야 한다.
-4. `report.build_header` 및 `report.build_report` 호출 시 `watchlist`·`fundamentals`가 주어지면 신호 줄 아래에 `    └ ...` 요약 줄이 출력되고, 주어지지 않으면(`None` 또는 유효 지표 없음) 기존과 동일하게 요약 줄 없이 출력되어야 한다.
-5. `python -m pytest tests/ -q` 실행 시 전체 테스트 스위트가 실패 없이 100% 통과해야 한다.
-6. 구현 결과 보고서가 `docs/implementation-result.md`에 작성되어야 한다.
+1. **`store.py` 하위 호환 및 JSON 동기화 (`FR-06`, `FR-11`)**:
+   - 기존 `load_watchlist()`, `save_watchlist()`, `load_recipients()`, `save_recipients()`가 기존 테스트와 100% 호환되어야 하며, `save_watchlist` ↔ `save_watchlist_config`, `save_recipients` ↔ `save_report_config` 간 양방향 동기화가 동작해야 한다.
+   - `normalize_symbol("kr", "005930") == "005930.KS"`, `format_symbol_display("005930.KS") == "삼성전자 (005930.KS)"`가 동작해야 한다.
+2. **비숫자 방어 (`R-1`)**:
+   - `report.format_position_summary({"week52_pct": 80.0}, {"trailing_pe": "Infinity"})` 및 `float("nan")` 입력 시 예외 없이 `"52주 밴드 80.0%"`만 반환해야 한다.
+3. **포트폴리오·매수/매도·배당 추적 (`FR-07`)**:
+   - `history.record_transaction`으로 매수·매도 시 이동평균 매수가, 잔여 수량, 매도 실현손익이 정확히 계산되고 초과 매도 시 `ValueError`가 발생해야 한다.
+   - `history.record_dividend`가 시장별 세후 추정 배당금(미국 15%, 한국 15.4% 차감)을 계산해야 한다.
+   - `history.calculate_portfolio_summary`가 종목별 평가손익·전일 대비 일일 수익 변화(`daily_pnl_delta`) 및 원화 환산 총계를 반환해야 한다.
+4. **포지션 지표 `?` 가이드 및 맞춤 이메일 블록 (`FR-08`, `FR-10`)**:
+   - `report.METRIC_GUIDE`와 `format_metric_guide()`가 6대 핵심 지표를 포함하고, `web/templates/index.html`과 `dashboard/index.html` 모두에서 `?` 툴팁과 지표 가이드가 제공되어야 한다.
+   - 이메일 블록 설정(`config/report.json`)을 통해 포함할 섹션을 제어할 수 있어야 한다.
+5. **수출입동향 수집 및 `data/latest.json` 발행 (`FR-09`, `FR-11`)**:
+   - `collectors/trade_stats.py`가 매월 1·11·21일 발표 일정(7일 이내)과 RSS 헤드라인을 수집(오류 시 `errors` 격리)하고, `publish.py`가 `data/latest.json`을 정상 생성해야 한다.
+6. **전체 테스트 통과**:
+   - 기존 96개 테스트와 신규 추가된 모든 테스트가 `python3 -m pytest tests/ -q` 실행 시 실패 없이 통과해야 한다.
 
 ---
 
 ## 5. 테스트할 정상 상황과 예외 상황
 
 ### 5.1 정상 상황 (Normal Cases)
-1. **신호 발생 시 LLM 페이로드에 `position` 및 `fundamentals` 컨텍스트 첨부 확인 (`test_build_email_attaches_position_and_fundamentals_to_llm_payload`)**
-   - **Given**: `NVDA`에 200일선 상향 돌파 신호가 발생하고, `watchlist["NVDA"]`에 `week52_pct=88.0`, `pct_vs_ma200=14.2`, `relative_strength_6m_pct=9.1`이 있으며, `fundamentals["NVDA"]`에 `trailing_pe=28.5`, `target_mean_price=150.0`이 있음.
-   - **When**: `main.build_email(watchlist, fundamentals, {})` 실행.
-   - **Then**: `interpret_signals`에 전달된 첫 번째 신호 객체의 `sig["position"]`에 `week52_pct == 88.0`, `pct_vs_ma200 == 14.2`, `relative_strength_6m_pct == 9.1`이 포함되고, `sig["fundamentals"]`에 `trailing_pe == 28.5`, `target_mean_price == 150.0`이 포함됨.
-2. **브리핑 리포트 헤더에 위치·밸류에이션 한 줄 요약 렌더링 확인 (`test_build_report_includes_position_summary_line`)**
-   - **Given**: `NVDA` 신호 1건과 `watchlist={"NVDA": {"week52_pct": 88.0, "pct_vs_ma200": 14.2, "relative_strength_6m_pct": -3.5}}`, `fundamentals={"NVDA": {"trailing_pe": 28.5}}`가 주어짐.
-   - **When**: `report.build_report(signals, ["NVDA"], "2026-08-02", [], detail_text="해설", watchlist=watchlist, fundamentals=fundamentals)` 호출.
-   - **Then**: 반환된 리포트 문자열에 `"    └ 52주 밴드 88.0% · 200일선 +14.2% · 6M 상대강도 -3.5%p · PER 28.5배"`가 포함됨.
-3. **`collect_all`이 필요한 수집기만 실행하는지 확인 (`test_collect_all_runs_only_active_collectors`)**
-   - **Given**: `all_symbols = ["NVDA"]`.
-   - **When**: `main.collect_all(["NVDA"])` 호출.
-   - **Then**: `watchlist`, `fundamentals`, `economic_cal` 결과만 수집되고 `us_market`, `kr_market`, `news` 키는 결과에 존재하지 않음.
-4. **`format_position_summary`의 전체 지표 포맷팅 확인 (`test_format_position_summary_all_fields`)**
-   - **Given**: `pos = {"week52_pct": 22.5, "pct_vs_ma200": -12.34, "relative_strength_6m_pct": 4.56}`, `fund = {"trailing_pe": 19.84}`.
-   - **When**: `report.format_position_summary(pos, fund)` 호출.
-   - **Then**: `"52주 밴드 22.5% · 200일선 -12.3% · 6M 상대강도 +4.6%p · PER 19.8배"` 반환.
+1. **한국 6자리 종목번호 자동 환산 및 v1↔v2 JSON 양방향 동기화 (`test_normalize_symbol_and_v1_v2_json_sync`)**
+   - **Given**: `store.normalize_symbol("kr", "005930")` 호출 및 `save_watchlist_config`로 종목/보유수량 저장.
+   - **When**: `load_watchlist()`(v1) 및 `load_watchlist_config()`(v2) 조회.
+   - **Then**: `"005930.KS"`로 정규화되고, v1 `watchlist.json`과 v2 `config/watchlist.json` 양쪽에 모두 반영되며 `format_symbol_display("005930.KS") == "삼성전자 (005930.KS)"`를 반환함.
+2. **복수 매수·부분 매도 후 이동평균단가, 실현손익, 일일 수익 변화 계산 (`test_portfolio_buy_sell_and_daily_pnl_summary`)**
+   - **Given**: `NVDA` 10주(`$100`) 매수 → 10주(`$120`) 추가 매수(평단가 `$110`, 20주) → 5주(`$130`) 매도(실현손익 `+$100`, 잔여 15주). 당일 `prev_close=125.0`, `last_close=135.0`, `usdkrw_rate=1400.0`.
+   - **When**: `history.calculate_portfolio_summary({"NVDA": {"prev_close": 125.0, "last_close": 135.0}}, usdkrw_rate=1400.0)` 호출.
+   - **Then**: 보유수량 `15`, 평단가 `110.0`, 미실현손익 `+375.0`(`+22.73%`), 일일 수익 변화(`daily_pnl_delta`) `+150.0`, 누적 실현손익 원화 환산 `140,000`원이 정확히 계산됨.
+3. **한·미 배당금 세후 추정액 자동 계산 (`test_record_dividend_calculates_net_amount_by_market`)**
+   - **Given**: `NVDA` 세전 `$100.0`, `005930.KS` 세전 `10,000`원 배당 등록.
+   - **When**: `history.record_dividend` 호출.
+   - **Then**: `NVDA`는 `net_amount == 85.0` (15% 차감), `005930.KS`는 `net_amount == 8460.0` (15.4% 차감)으로 저장됨.
+4. **관세청 수출입동향 발표 일정(1·11·21일) 탐지 및 리포트 섹션 출력 (`test_trade_stats_schedule_and_report_section`)**
+   - **Given**: `today = date(2026, 8, 9)` (11일 발표 D-2) 및 모킹된 RSS 헤드라인 1건.
+   - **When**: `trade_stats.fetch(today=date(2026, 8, 9))` 및 `report.format_trade_section(data)` 실행.
+   - **Then**: `"관세청 1~10일 수출입 현황"` 일정과 헤드라인이 포함된 `"📦 수출입 동향"` 섹션이 생성됨.
+5. **대시보드(A안·B안) 데이터 발행(`data/latest.json`) 및 맞춤 이메일 블록/지표 가이드 렌더링 (`test_publish_latest_and_dashboard_renders_custom_blocks_and_guide`)**
+   - **Given**: 포트폴리오 보유종목 1건, 수출입동향 1건, 이메일 블록 설정(`POST /settings/report`).
+   - **When**: `publish.build_latest_payload(...)` 저장 후 `GET /` 및 `GET /api/latest` 요청.
+   - **Then**: `data/latest.json`과 대시보드 HTML에 종목명 병기, 포트폴리오 요약, 이메일 블록 체크 상태, `?` 지표 해석 가이드가 모두 정상 포함됨.
 
 ### 5.2 예외 및 경계 상황 (Exception & Edge Cases)
-1. **일부 지표가 `None`인 경우(상장 200일 미만 종목 또는 적자 기업으로 PER `None`) (`test_format_position_summary_omits_none_fields`)**
-   - **Given**: `pos = {"week52_pct": 50.0, "pct_vs_ma200": None, "relative_strength_6m_pct": None}`, `fund = {"trailing_pe": None}`.
+1. **`yfinance`에서 `"Infinity"` 또는 `NaN`이 반환된 경우 리포트 포맷 방어 (`test_format_position_summary_skips_non_numeric_values`, R-1)**
+   - **Given**: `pos = {"week52_pct": 75.0, "pct_vs_ma200": float("nan")}`, `fund = {"trailing_pe": "Infinity"}`.
    - **When**: `report.format_position_summary(pos, fund)` 호출.
-   - **Then**: `None`인 항목은 건너뛰고 `"52주 밴드 50.0%"`만 반환하며 `TypeError`가 발생하지 않음.
-2. **위치·펀더멘털 데이터가 모두 비어 있거나 `"error"`가 있는 경우 (`test_format_position_summary_returns_empty_on_error_or_empty`)**
-   - **Given**: `pos = {"error": "timeout"}` 또는 `pos = {}`, `fund = {"error": "404"}`.
-   - **When**: `report.format_position_summary(pos, fund)` 및 `report.build_header(signals, ["NVDA"], "2026-08-02", watchlist={"NVDA": pos}, fundamentals={"NVDA": fund})` 호출.
-   - **Then**: `format_position_summary`는 `""`를 반환하고, `build_header` 출력에 빈 `"└"` 줄이 찍히지 않음.
-3. **펀더멘털 수집에 실패(`{"error": "boom"}`)한 종목에서 위치 신호가 발생한 경우 (`test_attach_related_news_handles_errored_fundamentals`)**
-   - **Given**: `watchlist["NVDA"]`는 정상이어서 `ma200_cross` 신호가 발생했으나, `fundamentals["NVDA"] = {"error": "boom"}`인 상태.
-   - **When**: `main._attach_related_news(signals, watchlist, fundamentals)` 호출.
-   - **Then**: 예외 없이 `sig["position"]`은 정상 채워지고, `sig["fundamentals"]`는 빈 딕셔너리 `{}`가 됨.
-4. **`collect_all`에서 `economic_cal` 내부 에러 및 수집기 예외 처리 (`test_collect_all_merges_economic_cal_errors_and_handles_exception`)**
-   - **Given**: `economic_cal.fetch`가 `{"events": [], "errors": ["FRED: 400"]}`를 반환하거나, `watchlist_stocks.fetch`에서 예외가 발생함.
-   - **When**: `main.collect_all(["NVDA"])` 호출.
-   - **Then**: `result["_errors"]`에 `"FRED: 400"` 및 `"watchlist: ..."` 에러 메시지가 정상 기록되고 프로세스가 중단되지 않음.
-5. **관심종목이 비어 있을 때(`all_symbols = []`) `collect_all` 동작 (`test_collect_all_with_empty_symbols`)**
-   - **Given**: `all_symbols = []`.
-   - **When**: `main.collect_all([])` 호출.
-   - **Then**: `watchlist_stocks.fetch`와 `fundamentals.fetch`는 호출되지 않고 `economic_cal.fetch`만 실행됨.
+   - **Then**: `ValueError` 없이 유효한 `"52주 밴드 75.0%"`만 반환됨.
+2. **보유 수량 초과 매도 시도 방어 (`test_record_transaction_rejects_oversell`)**
+   - **Given**: `AAPL` 5주 보유 상태.
+   - **When**: `history.record_transaction("2026-08-03", "AAPL", "SELL", 10, 200.0)` 호출.
+   - **Then**: `ValueError`가 발생하고 기존 보유 수량(5주)이 유지됨.
+3. **잘못된 거래 구분(`side`) 또는 0 이하 수량·배당금 입력 방어 (`test_record_transaction_and_dividend_reject_invalid_inputs`)**
+   - **Given**: `side="HOLD"` 또는 `quantity=0` 또는 `gross_amount=-10`.
+   - **When**: `record_transaction` / `record_dividend` 호출.
+   - **Then**: `ValueError`가 발생함.
+4. **보유종목의 당일 시세 수집 실패(`"error"`) 시 포트폴리오 계산 폴백 (`test_calculate_portfolio_summary_handles_missing_market_price`)**
+   - **Given**: `NVDA` 10주(평단가 `$100`) 보유 중이나 `watchlist_data = {"NVDA": {"error": "timeout"}}`.
+   - **When**: `history.calculate_portfolio_summary(watchlist_data)` 호출.
+   - **Then**: 예외 없이 평단가(`$100`)로 폴백하여 `unrealized_pnl == 0.0`, `daily_pnl_delta == 0.0`을 반환함.
+5. **수출입동향 RSS 파싱 실패 시 에러 격리 (`test_trade_stats_records_rss_error_without_raising`)**
+   - **Given**: `feedparser.parse`에서 네트워크 예외 발생.
+   - **When**: `trade_stats.fetch(today=date(2026, 8, 10))` 호출.
+   - **Then**: 예외를 던지지 않고 `result["errors"]`에 기록하며 정기 발표 일정(`result["events"]`)은 정상 반환됨.
