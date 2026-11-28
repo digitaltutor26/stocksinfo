@@ -109,3 +109,106 @@ def test_report_calls_without_context_preserve_output():
         assert report.build_report(signals, ["NVDA"], "2026-08-02", [], "해설", context, {}) == (
             header + "\n\n─── 상세 " + "─" * 20 + "\n해설\n\n" + report.DISCLAIMER
         )
+
+
+# ── R-1 수치 안전성 ───────────────────────────────────────────────────────
+
+def test_format_position_summary_skips_non_numeric_values():
+    assert report.format_position_summary(
+        {"week52_pct": 75.0, "pct_vs_ma200": float("nan")}, {"trailing_pe": "Infinity"},
+    ) == "52주 밴드 75.0%"
+    assert report.format_position_summary({"week52_pct": 80.0}, {"trailing_pe": float("nan")}) == "52주 밴드 80.0%"
+    assert report.format_position_summary(
+        {"week52_pct": float("inf"), "pct_vs_ma200": "abc", "relative_strength_6m_pct": True},
+        {"trailing_pe": float("-inf")},
+    ) == ""
+
+
+def test_build_report_survives_infinity_pe():
+    text = report.build_report([_sig("NVDA", "yellow")], ["NVDA"], "2026-08-02", [],
+                               watchlist={"NVDA": {"week52_pct": 50.0}},
+                               fundamentals={"NVDA": {"trailing_pe": "Infinity"}})
+    assert "└ 52주 밴드 50.0%" in text
+
+
+# ── 지표 가이드 · 포트폴리오 · 수출입 섹션 ───────────────────────────────
+
+def test_dashboard_and_report_render_metric_guide():
+    assert [m["key"] for m in report.METRIC_GUIDE] == [
+        "week52_pct", "pct_vs_ma200", "drawdown_from_high_pct",
+        "relative_strength_6m_pct", "trailing_pe", "volume_ratio",
+    ]
+    text = report.build_report([_sig("NVDA", "yellow")], ["NVDA"], "2026-08-02", [], include_guide=True)
+    assert "💡 지표 읽는 법" in text
+    for label in ("52주 밴드", "200일선 이격도", "6M 상대강도"):
+        assert label in text
+    assert text.index("💡 지표 읽는 법") < text.index(report.DISCLAIMER)
+    assert "💡" in report.build_no_signal_report([], "2026-08-02", [], include_guide=True)
+    assert "💡" not in report.build_report([_sig("NVDA", "yellow")], ["NVDA"], "2026-08-02", [])
+
+
+def _portfolio(**overrides):
+    base = {
+        "holdings": [{
+            "symbol": "NVDA", "display_name": "NVIDIA (NVDA)", "currency": "USD", "quantity": 10.0,
+            "avg_buy_price": 100.0, "last_close": 120.0, "market_value": 1200.0, "cost_basis": 1000.0,
+            "unrealized_pnl": 200.0, "unrealized_pnl_pct": 20.0, "daily_pnl_delta": 50.0,
+        }, {
+            "symbol": "005930.KS", "display_name": "삼성전자 (005930.KS)", "currency": "KRW", "quantity": 100.0,
+            "avg_buy_price": 70000.0, "last_close": 68000.0, "market_value": 6800000.0, "cost_basis": 7000000.0,
+            "unrealized_pnl": -200000.0, "unrealized_pnl_pct": -2.86, "daily_pnl_delta": -10000.0,
+        }],
+        "total_value_krw": 15_200_000, "total_cost_krw": 14_000_000,
+        "total_unrealized_pnl_krw": 1_200_000, "total_unrealized_pnl_pct": 8.57,
+        "total_daily_delta_krw": 150_000, "total_realized_pnl_krw": 300_000,
+        "total_dividends_gross_krw": 100_000, "total_dividends_net_krw": 85_000, "usdkrw_rate": 1350.0,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_format_portfolio_section_matches_spec_format():
+    text = report.format_portfolio_section(_portfolio())
+    assert text.splitlines() == [
+        "💼 내 포트폴리오 요약 (환율 1,350원 기준)",
+        "  총 평가액 15,200,000원 · 미실현 +1,200,000원 (+8.57%) · 일일변화 +150,000원",
+        "  누적 실현손익 +300,000원 · 누적 배당(세후) 85,000원",
+        "  • NVIDIA (NVDA): 10주 · 평단 $100.00 → 현재 $120.00 (+20.00% / 일일 +$50.00)",
+        "  • 삼성전자 (005930.KS): 100주 · 평단 70,000원 → 현재 68,000원 (-2.86% / 일일 -10,000원)",
+    ]
+
+
+def test_portfolio_section_placement_and_empty_cases():
+    assert report.format_portfolio_section(None) == ""
+    assert report.format_portfolio_section(_portfolio(holdings=[])) == ""
+    text = report.build_report([_sig("NVDA", "yellow")], ["NVDA"], "2026-08-02", ["CPI(수)"],
+                               portfolio_summary=_portfolio())
+    assert text.index("🟡 관찰") < text.index("💼") < text.index("📅 이번 주")
+    quiet = report.build_no_signal_report(["NVDA"], "2026-08-02", [], portfolio_summary=_portfolio())
+    assert "💼 내 포트폴리오 요약" in quiet
+
+
+def test_trade_stats_schedule_and_report_section():
+    from datetime import date
+    from unittest.mock import MagicMock, patch
+    from collectors import trade_stats
+    entry = MagicMock()
+    entry.get = lambda k, d="": {"title": "8월 1~10일 수출 12% 증가", "link": "http://x", "published": "p"}.get(k, d)
+    feed = MagicMock(entries=[entry], bozo=False)
+    with patch("collectors.trade_stats.feedparser.parse", return_value=feed):
+        data = trade_stats.fetch(today=date(2026, 8, 9))
+    text = report.format_trade_section(data)
+    assert text.startswith("📦 수출입 동향")
+    assert "관세청 1~10일 수출입 현황" in text
+    assert "08-11(화)" in text
+    assert "8월 1~10일 수출 12% 증가" in text
+
+
+def test_trade_section_empty_and_placement():
+    assert report.format_trade_section(None) == ""
+    assert report.format_trade_section({"events": [], "headlines": []}) == ""
+    trade = {"events": [{"date": "2026-08-11", "name": "관세청 1~10일 수출입 현황"}], "headlines": []}
+    text = report.build_report([_sig("NVDA", "yellow")], ["NVDA"], "2026-08-02", ["CPI(수)"],
+                               detail_text="해설", trade_data=trade)
+    assert text.index("📅 이번 주") < text.index("📦 수출입 동향") < text.index("─── 상세")
+    assert "📦" in report.build_no_signal_report([], "2026-08-02", [], trade_data=trade)

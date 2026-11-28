@@ -154,3 +154,20 @@ def test_fundamentals_error_symbol_is_skipped():
     import signals
     result = signals.evaluate({}, {"NVDA": {"error": "boom"}}, "2026-08-02")
     assert result == []
+
+
+def test_valuation_band_skips_non_numeric_pe(tmp_path, monkeypatch):
+    """R-1: "Infinity"/NaN from yfinance must not crash the rule engine,
+    either as today's value or inside stored history."""
+    monkeypatch.setattr("history.DB_FILE", tmp_path / "r1.db")
+    import history
+    import signals
+    for i in range(25):
+        history.save_snapshot(f"2026-07-{i + 1:02d}", "NVDA",
+                              {"last_close": 100.0, "trailing_pe": "Infinity" if i == 0 else 20.0 + i % 3})
+    pos = {"last_close": 100.0, "volume_ratio": 1.0}
+    for pe in ("Infinity", float("nan")):
+        assert signals.evaluate({"NVDA": pos}, {"NVDA": {"trailing_pe": pe}}, "2026-08-01") == []
+    out = signals.evaluate({"NVDA": pos}, {"NVDA": {"trailing_pe": 40.0, "target_mean_price": "Infinity"}},
+                           "2026-08-01")
+    assert [s["type"] for s in out] == ["valuation_band"]

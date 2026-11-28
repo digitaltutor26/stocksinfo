@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, timedelta
 
 import history
@@ -84,11 +85,11 @@ def _fundamental_signals(symbol: str, fund: dict, today: str) -> list[dict]:
             pass
 
     trailing_pe = fund.get("trailing_pe")
-    if trailing_pe is not None:
+    if _is_finite_number(trailing_pe):
         since = _days_ago(today, 730)
         pe_values = [
             r["trailing_pe"] for r in history.get_snapshots_since(symbol, since)
-            if r.get("trailing_pe") is not None
+            if _is_finite_number(r.get("trailing_pe"))
         ]
         # A real 5-year PER band needs 5 years of stored snapshots, which a
         # fresh DB doesn't have yet — the band strengthens as history
@@ -105,10 +106,10 @@ def _fundamental_signals(symbol: str, fund: dict, today: str) -> list[dict]:
                 })
 
     target_mean = fund.get("target_mean_price")
-    if target_mean is not None:
+    if _is_finite_number(target_mean):
         prior = history.get_latest_snapshot_before(symbol, _days_ago(today, 6))
         prior_target = prior.get("target_mean_price") if prior else None
-        if prior_target:
+        if _is_finite_number(prior_target) and prior_target:
             change_pct = (target_mean - prior_target) / prior_target * 100
             if abs(change_pct) >= TARGET_PRICE_CHANGE_THRESHOLD_PCT:
                 direction = "상향" if change_pct > 0 else "하향"
@@ -118,6 +119,12 @@ def _fundamental_signals(symbol: str, fund: dict, today: str) -> list[dict]:
                 })
 
     return out
+
+
+def _is_finite_number(value) -> bool:
+    """yfinance can hand back "Infinity", NaN or other strings; such values
+    must be skipped rather than crash the rule engine (R-1)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _days_ago(today: str, days: int) -> str:

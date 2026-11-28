@@ -57,7 +57,7 @@
           <input type="hidden" name="symbol" value="{{ sym }}">
           <button type="submit"
             class="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-red-900/40 border border-slate-700 hover:border-red-700 rounded-lg text-sm transition-colors group">
-            <span class="font-mono font-medium text-slate-200">{{ sym }}</span>
+            <span class="font-medium text-slate-200">{{ symbol_names.get(sym, sym) }}</span>
             <span class="text-slate-500 group-hover:text-red-400 text-xs">✕</span>
           </button>
         </form>
@@ -92,7 +92,7 @@
           <input type="hidden" name="symbol" value="{{ sym }}">
           <button type="submit"
             class="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-red-900/40 border border-slate-700 hover:border-red-700 rounded-lg text-sm transition-colors group">
-            <span class="font-mono font-medium text-slate-200">{{ sym }}</span>
+            <span class="font-medium text-slate-200">{{ symbol_names.get(sym, sym) }}</span>
             <span class="text-slate-500 group-hover:text-red-400 text-xs">✕</span>
           </button>
         </form>
@@ -103,14 +103,14 @@
 
       <form method="post" action="/watchlist/add" class="flex gap-2">
         <input type="hidden" name="market" value="kr">
-        <input type="text" name="symbol" placeholder="005930.KS, 000660.KS..."
+        <input type="text" name="symbol" placeholder="005930 또는 005930.KS"
           class="flex-1 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-blue-500">
         <button type="submit"
           class="px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm rounded-lg transition-colors">
           추가
         </button>
       </form>
-      <p class="text-xs text-slate-600 mt-2">형식: 종목코드.KS (예: 005930.KS)</p>
+      <p class="text-xs text-slate-600 mt-2">6자리 종목번호만 입력하면 .KS가 자동으로 붙습니다. 코스닥은 .KQ를 붙여 입력하세요.</p>
     </div>
 
     <!-- Email Recipients -->
@@ -145,6 +145,120 @@
 
   </main>
 
+  <!-- Portfolio -->
+  <section class="max-w-6xl mx-auto px-6 pb-6">
+    <div class="bg-slate-900 rounded-xl border border-slate-800 p-5">
+      <div class="flex items-center gap-2 mb-4">
+        <span class="text-lg">💼</span>
+        <h2 class="text-base font-semibold text-white">내 포트폴리오</h2>
+        {% if portfolio_summary %}
+        <span class="ml-auto text-xs text-slate-500">환율 {{ "{:,.2f}".format(portfolio_summary.usdkrw_rate) }}원 기준 · 시세는 최근 저장 스냅샷 기준</span>
+        {% endif %}
+      </div>
+
+      {% if portfolio_summary and portfolio_summary.holdings %}
+      {% set ps = portfolio_summary %}
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4 text-sm">
+        <div class="bg-slate-800 rounded-lg p-3"><p class="text-slate-400 text-xs">총 평가액</p><p class="text-white font-semibold">{{ "{:,}".format(ps.total_value_krw) }}원</p></div>
+        <div class="bg-slate-800 rounded-lg p-3"><p class="text-slate-400 text-xs">미실현 손익 <span class="cursor-help text-slate-500" title="현재 평가액에서 매수원가(평단가 × 수량)를 뺀 금액입니다. 아직 팔지 않은 종목의 손익입니다.">?</span></p><p class="{{ 'text-emerald-400' if ps.total_unrealized_pnl_krw >= 0 else 'text-red-400' }} font-semibold">{{ "{:+,}".format(ps.total_unrealized_pnl_krw) }}원 ({{ "{:+.2f}".format(ps.total_unrealized_pnl_pct) }}%)</p></div>
+        <div class="bg-slate-800 rounded-lg p-3"><p class="text-slate-400 text-xs">일일 변화 <span class="cursor-help text-slate-500" title="전일 종가 대비 오늘 종가 변화에 보유 수량을 곱한 금액입니다. 미국 주식은 적용 환율로 원화 환산합니다.">?</span></p><p class="{{ 'text-emerald-400' if ps.total_daily_delta_krw >= 0 else 'text-red-400' }} font-semibold">{{ "{:+,}".format(ps.total_daily_delta_krw) }}원</p></div>
+        <div class="bg-slate-800 rounded-lg p-3"><p class="text-slate-400 text-xs">실현손익 · 배당(세후) <span class="cursor-help text-slate-500" title="실현손익은 매도 시 (매도가 − 평단가) × 수량 − 수수료의 누적입니다. 배당 세후액은 원천징수(미국 15%, 한국 15.4%) 추정치입니다.">?</span></p><p class="text-white font-semibold">{{ "{:+,}".format(ps.total_realized_pnl_krw) }}원 · {{ "{:,}".format(ps.total_dividends_net_krw) }}원</p></div>
+      </div>
+      <div class="overflow-x-auto mb-4">
+        <table class="w-full text-sm">
+          <thead class="text-slate-400 text-xs text-left">
+            <tr><th class="py-2 pr-3">종목</th><th class="pr-3 text-right">수량</th><th class="pr-3 text-right">평단가</th><th class="pr-3 text-right">현재가</th><th class="pr-3 text-right">평가손익</th><th class="text-right">일일 변화</th></tr>
+          </thead>
+          <tbody>
+            {% for h in ps.holdings %}
+            {% set money = "₩{:,.0f}" if h.currency == "KRW" else "${:,.2f}" %}
+            <tr class="border-t border-slate-800">
+              <td class="py-2 pr-3 text-slate-200">{{ h.display_name }}</td>
+              <td class="pr-3 text-right">{{ "{:g}".format(h.quantity) }}</td>
+              <td class="pr-3 text-right">{{ money.format(h.avg_buy_price) }}</td>
+              <td class="pr-3 text-right">{{ money.format(h.last_close) }}</td>
+              <td class="pr-3 text-right {{ 'text-emerald-400' if h.unrealized_pnl >= 0 else 'text-red-400' }}">{{ money.format(h.unrealized_pnl) }} ({{ "{:+.2f}".format(h.unrealized_pnl_pct) }}%)</td>
+              <td class="text-right {{ 'text-emerald-400' if h.daily_pnl_delta >= 0 else 'text-red-400' }}">{{ money.format(h.daily_pnl_delta) }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="text-slate-600 text-sm mb-4">보유 종목이 없습니다. 아래에서 매수 거래를 등록하세요.</p>
+      {% endif %}
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <form method="post" action="/portfolio/transaction" class="bg-slate-800/60 rounded-lg p-4 grid grid-cols-2 gap-2 text-sm">
+          <p class="col-span-2 text-slate-300 font-medium">매수 / 매도 등록</p>
+          <input type="date" name="trade_date" value="{{ today }}" required class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white">
+          <select name="side" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white"><option value="BUY">매수</option><option value="SELL">매도</option></select>
+          <select name="market" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white"><option value="us">미국</option><option value="kr">한국</option></select>
+          <input type="text" name="symbol" placeholder="NVDA 또는 005930" required class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <input type="text" name="quantity" placeholder="수량" required inputmode="decimal" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <input type="text" name="price" placeholder="단가" required inputmode="decimal" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <input type="text" name="fee" placeholder="수수료·세금 (선택)" inputmode="decimal" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <input type="text" name="memo" placeholder="메모 (선택)" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <button type="submit" class="col-span-2 px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded transition-colors">거래 등록</button>
+        </form>
+        <form method="post" action="/portfolio/dividend" class="bg-slate-800/60 rounded-lg p-4 grid grid-cols-2 gap-2 text-sm">
+          <p class="col-span-2 text-slate-300 font-medium">배당 입금 등록</p>
+          <input type="date" name="pay_date" value="{{ today }}" required class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white">
+          <select name="market" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white"><option value="us">미국</option><option value="kr">한국</option></select>
+          <input type="text" name="symbol" placeholder="NVDA 또는 005930" required class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <input type="text" name="gross_amount" placeholder="배당금(세전)" required inputmode="decimal" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <input type="text" name="net_amount" placeholder="세후 (비우면 자동 추정)" inputmode="decimal" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <input type="text" name="memo" placeholder="메모 (선택)" class="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-white placeholder-slate-500">
+          <button type="submit" class="col-span-2 px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded transition-colors">배당 등록</button>
+        </form>
+      </div>
+
+      {% if transactions or dividends %}
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4 text-xs text-slate-400">
+        <div>
+          <p class="text-slate-300 font-medium mb-1">최근 거래</p>
+          {% for t in transactions %}
+          <p>{{ t.trade_date }} · {{ symbol_names.get(t.symbol, t.symbol) }} · {{ "매수" if t.side == "BUY" else "매도" }} {{ "{:g}".format(t.quantity) }}주 @ {{ "{:,.2f}".format(t.price) }}{% if t.side == "SELL" %} · 실현 {{ "{:+,.2f}".format(t.realized_pnl) }}{% endif %}</p>
+          {% else %}<p>없음</p>{% endfor %}
+        </div>
+        <div>
+          <p class="text-slate-300 font-medium mb-1">최근 배당</p>
+          {% for d in dividends %}
+          <p>{{ d.pay_date }} · {{ symbol_names.get(d.symbol, d.symbol) }} · 세전 {{ "{:,.2f}".format(d.gross_amount) }} {{ d.currency }} (세후 {{ "{:,.2f}".format(d.net_amount) }})</p>
+          {% else %}<p>없음</p>{% endfor %}
+        </div>
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
+  <!-- Trade trends -->
+  <section class="max-w-6xl mx-auto px-6 pb-6">
+    <div class="bg-slate-900 rounded-xl border border-slate-800 p-5 text-sm">
+      <p class="font-medium text-slate-300 mb-2">📦 수출입 동향 발표 일정 (7일 이내)</p>
+      {% for ev in trade_stats.events %}
+      <p class="text-slate-400">{{ ev.date }} · {{ ev.name }}</p>
+      {% else %}
+      <p class="text-slate-600">7일 이내 예정된 관세청 발표가 없습니다. (매월 1일·11일·21일 발표)</p>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- Metric guide -->
+  <section class="max-w-6xl mx-auto px-6 pb-6">
+    <div class="bg-slate-900 rounded-xl border border-slate-800 p-5 text-sm">
+      <p class="font-medium text-slate-300 mb-3">📖 포지션 지표 해석 가이드</p>
+      <dl class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        {% for m in metric_guide %}
+        <div class="bg-slate-800/60 rounded-lg p-3">
+          <dt class="text-white font-medium">{{ m.label }} <span class="cursor-help text-slate-500" title="{{ m.desc }}">?</span></dt>
+          <dd class="text-slate-400 mt-1">{{ m.desc }}</dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </div>
+  </section>
+
   <!-- Guide -->
   <div class="max-w-6xl mx-auto px-6 pb-8">
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-5 text-sm text-slate-400">
@@ -152,7 +266,8 @@
       <ul class="space-y-1 list-disc list-inside">
         <li>종목/이메일 추가 후 <strong class="text-white">↑ GitHub 저장</strong>을 눌러야 매일 자동 실행에 반영됩니다</li>
         <li><strong class="text-white">▶ 지금 전송</strong>으로 즉시 테스트 가능합니다</li>
-        <li>한국 종목은 <code class="text-emerald-400">종목코드.KS</code> 형식으로 입력하세요 (삼성전자: 005930.KS)</li>
+        <li>한국 종목은 6자리 종목번호(예: <code class="text-emerald-400">005930</code>)만 입력해도 됩니다. 코스닥 종목은 <code class="text-emerald-400">.KQ</code>를 붙여 입력하세요</li>
+        <li>포트폴리오·거래·배당 기록은 이 컴퓨터의 <code class="text-emerald-400">stocksinfo.db</code>에 저장됩니다</li>
       </ul>
     </div>
   </div>

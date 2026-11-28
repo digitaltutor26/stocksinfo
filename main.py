@@ -8,7 +8,7 @@ from datetime import date, datetime
 import history
 import report
 import signals as signal_engine
-from collectors import economic_cal, fundamentals
+from collectors import economic_cal, fundamentals, fx_rate, trade_stats
 from collectors import watchlist_stocks
 from delivery.email_sender import send, send_error
 from store import load_recipients, load_watchlist
@@ -128,7 +128,37 @@ def _attach_related_news(
     return enriched
 
 
-def build_email(watchlist: dict, fundamentals_data: dict, econ_cal: dict) -> str:
+def _collect_extras() -> dict:
+    """Trade-trend data and the USD/KRW rate. Each part fails independently and
+    only degrades its own section — never the briefing itself."""
+    extras = {"trade_stats": None, "usdkrw_rate": None, "errors": []}
+    try:
+        extras["trade_stats"] = trade_stats.fetch()
+        extras["errors"].extend(extras["trade_stats"].get("errors", []))
+    except Exception as e:
+        extras["errors"].append(f"trade_stats: {e}")
+    try:
+        extras["usdkrw_rate"] = fx_rate.fetch_usdkrw()
+        if extras["usdkrw_rate"] is None:
+            extras["errors"].append("fx: KRW=X 환율 없음 — 기본 환율 사용")
+    except Exception as e:
+        extras["errors"].append(f"fx: {e}")
+    return extras
+
+
+def _portfolio_summary(watchlist: dict, fundamentals_data: dict, usdkrw_rate: float | None) -> dict | None:
+    try:
+        summary = history.calculate_portfolio_summary(
+            watchlist, fundamentals_data, usdkrw_rate or history.DEFAULT_USDKRW_RATE,
+        )
+    except Exception:
+        log.warning("Portfolio summary failed; omitting section", exc_info=True)
+        return None
+    return summary if summary.get("holdings") else None
+
+
+def build_email(watchlist: dict, fundamentals_data: dict, econ_cal: dict,
+                trade_data: dict | None = None, usdkrw_rate: float | None = None) -> str:
     today = date.today()
     today_str = today.isoformat()
 
@@ -139,8 +169,13 @@ def build_email(watchlist: dict, fundamentals_data: dict, econ_cal: dict) -> str
     calendar_events = _ticker_calendar_events(fundamentals_data, today)
     calendar_events += [ev["name"] for ev in (econ_cal or {}).get("events", []) if ev.get("name")]
 
+    portfolio_summary = _portfolio_summary(watchlist, fundamentals_data, usdkrw_rate)
+
     if not detected_signals:
-        return report.build_no_signal_report(watchlist_symbols, today_str, calendar_events)
+        return report.build_no_signal_report(
+            watchlist_symbols, today_str, calendar_events,
+            portfolio_summary=portfolio_summary, trade_data=trade_data, include_guide=True,
+        )
 
     enriched_signals = _attach_related_news(detected_signals, watchlist, fundamentals_data)
     try:
@@ -151,6 +186,7 @@ def build_email(watchlist: dict, fundamentals_data: dict, econ_cal: dict) -> str
     return report.build_report(
         detected_signals, watchlist_symbols, today_str, calendar_events, detail_text,
         watchlist=watchlist, fundamentals=fundamentals_data,
+        portfolio_summary=portfolio_summary, trade_data=trade_data, include_guide=True,
     )
 
 
@@ -161,16 +197,27 @@ def main():
     try:
         wl = load_watchlist()
         all_symbols = wl.get("us", []) + wl.get("kr", [])
+        # Holdings need today's price for PnL even if they're not on the watchlist.
+        try:
+            held = [h["symbol"] for h in history.get_holdings()]
+        except Exception:
+            log.warning("Could not read holdings", exc_info=True)
+            held = []
+        all_symbols += [s for s in held if s not in all_symbols]
 
         data = collect_all(all_symbols)
+        extras = _collect_extras()
 
-        if data.get("_errors"):
-            log.warning(f"Partial data — errors: {data['_errors']}")
+        errors = data.get("_errors", []) + extras["errors"]
+        if errors:
+            log.warning(f"Partial data — errors: {errors}")
 
         email_body = build_email(
             data.get("watchlist") or {},
             data.get("fundamentals") or {},
             data.get("economic_cal") or {},
+            trade_data=extras["trade_stats"],
+            usdkrw_rate=extras["usdkrw_rate"],
         )
 
         # 수신자 목록에서 발송 (없으면 .env의 EMAIL_RECEIVER로 fallback)

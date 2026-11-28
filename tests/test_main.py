@@ -217,6 +217,7 @@ def test_main_sends_briefing_instead_of_error_email_when_llm_unavailable():
     with patch("config.validate"), \
          patch("main.load_watchlist", return_value={"us": ["NVDA"], "kr": []}), \
          patch("main.collect_all", return_value=data), \
+         patch("main._collect_extras", return_value={"trade_stats": None, "usdkrw_rate": None, "errors": []}), \
          patch("main.interpret_signals", side_effect=RuntimeError("모든 모델 실패: 404")), \
          patch("main.load_recipients", return_value={"emails": ["receiver@test.com"]}), \
          patch("main.send") as send, patch("main.send_error") as send_error:
@@ -226,3 +227,48 @@ def test_main_sends_briefing_instead_of_error_email_when_llm_unavailable():
     assert "200일선 상향 돌파" in send.call_args.args[0]
     assert "AI 해설을 일시적으로 제공하지 못했습니다." in send.call_args.args[0]
     send_error.assert_not_called()
+
+
+def test_collect_extras_isolates_trade_and_fx_failures():
+    import main
+    with patch("main.trade_stats.fetch", side_effect=RuntimeError("rss down")), \
+         patch("main.fx_rate.fetch_usdkrw", side_effect=RuntimeError("fx down")):
+        extras = main._collect_extras()
+    assert extras["trade_stats"] is None
+    assert extras["usdkrw_rate"] is None
+    assert extras["errors"] == ["trade_stats: rss down", "fx: fx down"]
+
+
+def test_build_email_includes_portfolio_trade_and_guide_sections():
+    import history
+    import main
+    history.record_transaction("2026-08-01", "NVDA", "BUY", 10, 100.0)
+    watchlist = {"NVDA": _pos(prev_close=110.0, last_close=120.0)}
+    trade = {"events": [{"date": "2026-08-11", "name": "관세청 1~10일 수출입 현황"}],
+             "headlines": [{"title": "10월 수출 4.6% 증가"}]}
+    body = main.build_email(watchlist, {}, {}, trade_data=trade, usdkrw_rate=1400.0)
+    assert "💼 내 포트폴리오 요약 (환율 1,400원 기준)" in body
+    assert "NVIDIA (NVDA): 10주 · 평단 $100.00 → 현재 $120.00 (+20.00% / 일일 +$100.00)" in body
+    assert "📦 수출입 동향" in body and "10월 수출 4.6% 증가" in body
+    assert "💡 지표 읽는 법" in body
+    assert body.index("💡 지표 읽는 법") < body.index("투자 참고용")
+
+
+def test_build_email_without_holdings_has_no_portfolio_section():
+    import main
+    body = main.build_email({"NVDA": _pos()}, {}, {})
+    assert "💼" not in body
+
+
+def test_main_adds_held_symbols_to_collection():
+    import history
+    import main
+    history.record_transaction("2026-08-01", "MSFT", "BUY", 1, 400.0)
+    with patch("config.validate"), \
+         patch("main.load_watchlist", return_value={"us": ["NVDA"], "kr": []}), \
+         patch("main.collect_all", return_value={}) as collect, \
+         patch("main._collect_extras", return_value={"trade_stats": None, "usdkrw_rate": None, "errors": []}), \
+         patch("main.load_recipients", return_value={"emails": ["r@test.com"]}), \
+         patch("main.send"):
+        main.main()
+    collect.assert_called_once_with(["NVDA", "MSFT"])
